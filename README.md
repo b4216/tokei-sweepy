@@ -1,0 +1,31 @@
+# tokei-sweepy
+
+Standalone **Sweepy Brain** career advisor plugin for [Tokei](https://github.com/b4216/Tokei) (Umamusume Pretty Derby, Global), built on **Tokei Plugin API v1**.
+
+- Opt-in by default (`enabled=false`, `show_hud=false`) — no background traffic until you turn it on.
+- Subscribes to decrypted game msgpack via Tokei's SEH-guarded C-ABI callbacks (`trackside_register_response_cb` / `trackside_register_request_cb`) with no competing hooks.
+- Renders a clean, flat floating HUD through Tokei's existing ImGui pass (`trackside_hud_set_json`), automatically hidden in Streamer Mode.
+- Strips account identifiers (`viewer_id`, `steam_id`, `auth_key`, `session_ticket`, `device_id`, `udid`, `friend_code`, `trainer_name`, `owner_name`) before sending career state to the brain server (default: `https://mayano.top/sweepy`).
+
+## Install
+
+Requires **Tokei v1.1.0+**.
+
+1. Copy `sweepy.dll` and `sweepy.menu.cfg` into `<game_dir>\trackside_plugins\`.
+2. Start the game and open **Insert → Plugins → Local plugins → Sweepy Advisor**.
+3. Set your API key (or click **Request free key**), then enable **Enable Sweepy Advisor** and **Show floating HUD**.
+
+Settings are stored in `<game_dir>\trackside_plugins\sweepy.cfg`.
+
+## Build
+
+```powershell
+cargo test
+cargo build --release
+```
+
+Output: `target\release\sweepy.dll`.
+
+## License
+
+MIT

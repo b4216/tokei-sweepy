@@ -1,0 +1,4 @@
+/target
+*.log
+trackside_plugins/
+sweepy.cfg
