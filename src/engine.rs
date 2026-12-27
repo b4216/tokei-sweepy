@@ -99,6 +99,7 @@ impl Default for ParentConfig {
 pub struct SweepyConfig {
     pub enabled: bool,
     pub show_hud: bool,
+    pub hud_toggle_key: String,
     pub api_url: String,
     pub api_key: String,
     pub account_salt: String,
@@ -125,6 +126,7 @@ impl Default for SweepyConfig {
         Self {
             enabled: false,
             show_hud: false,
+            hud_toggle_key: "End".into(),
             api_url: DEFAULT_API_URL.into(),
             api_key: String::new(),
             account_salt: generate_salt(),

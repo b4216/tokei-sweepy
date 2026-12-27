@@ -28,6 +28,7 @@ const DEFAULT_CFG: &str = "\
 # Sweepy Advisor configuration (auto-saved)
 enabled=false
 show_hud=false
+hud_toggle_key=End
 auto_ask=true
 mode=scoremaxxer
 advise_skills=false
@@ -118,6 +119,34 @@ fn parse_bool(val: &str, default: bool) -> bool {
     }
 }
 
+pub fn parse_vk(name: &str) -> Option<i32> {
+    let s = name.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "none" | "off" => None,
+        "end" => Some(0x23),
+        "home" => Some(0x24),
+        "insert" | "ins" => Some(0x2D),
+        "delete" | "del" => Some(0x2E),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        other => other
+            .strip_prefix("0x")
+            .and_then(|hex| i32::from_str_radix(hex, 16).ok()),
+    }
+}
+
 fn ensure_default_cfg(path: &Path) {
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -140,6 +169,10 @@ fn apply_cfg_from_disk(path: &Path) {
     let show_hud = kv_get(&kv, "show_hud")
         .map(|v| parse_bool(v, prev.show_hud))
         .unwrap_or(prev.show_hud);
+    let hud_toggle_key = kv_get(&kv, "hud_toggle_key")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| prev.hud_toggle_key.clone());
     let auto_ask = kv_get(&kv, "auto_ask")
         .map(|v| parse_bool(v, prev.auto_ask))
         .unwrap_or(prev.auto_ask);
@@ -179,6 +212,7 @@ fn apply_cfg_from_disk(path: &Path) {
         |c| {
             c.enabled = enabled;
             c.show_hud = show_hud;
+            c.hud_toggle_key = hud_toggle_key;
             c.auto_ask = auto_ask;
             c.advise_skills = advise_skills;
             c.burn_clocks = burn_clocks;
@@ -268,6 +302,11 @@ unsafe extern "C" fn on_action(ptr: *const u8, len: usize, _ud: *mut c_void) {
         "reask" => engine::reask_now(),
         "reset" => engine::reset_session(),
         "request_free_key" => engine::request_free_key(),
+        "toggle_hud" => {
+            let next = !engine::get_config().show_hud;
+            engine::update_config(|c| c.show_hud = next, false, false);
+            let _ = sync_cfg_field(&path, &[("show_hud", if next { "true" } else { "false" })]);
+        }
         "toggle_autoplay" => {
             if host::has_v2() {
                 autoplay::toggle("UI");
@@ -325,49 +364,80 @@ fn worker() {
     let mut last_status = String::new();
     let mut last_api_key = engine::get_config().api_key;
     let mut hud_visible = false;
+    let mut hud_key_was_down = false;
+    let mut tick: u8 = 0;
 
     loop {
-        let mt = file_mtime(&path);
-        if mt != last_mtime {
-            last_mtime = mt;
-            apply_cfg_from_disk(&path);
-            last_api_key = engine::get_config().api_key;
-        }
-
-        let cfg = engine::get_config();
-        let snap = engine::get_ui_snapshot();
-
-        // Sync back API key (e.g. from "Request free key") and status_line to sweepy.cfg.
-        let status = status_summary(&snap, &cfg);
-        let mut updates: Vec<(&str, &str)> = Vec::new();
-        if status != last_status {
-            updates.push(("status_line", &status));
-        }
-        if cfg.api_key != last_api_key {
-            updates.push(("api_key", &cfg.api_key));
-        }
-        if !updates.is_empty() {
-            last_mtime = sync_cfg_field(&path, &updates);
-            last_status = status;
-            last_api_key = cfg.api_key.clone();
-        }
-
-        // Push declarative HUD JSON only when visibility or content changes.
-        let want_hud = cfg.enabled && cfg.show_hud;
-        if want_hud {
-            let json = hud::build_hud_json(&snap, &cfg);
-            if json != last_hud_json {
-                api.hud_set_json(PLUGIN_ID, &json);
-                last_hud_json = json;
+        let mut force_sync = false;
+        let cfg_now = engine::get_config();
+        if cfg_now.enabled {
+            if let Some(vk) = parse_vk(&cfg_now.hud_toggle_key) {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                let down = unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+                if down && !hud_key_was_down {
+                    let next = !cfg_now.show_hud;
+                    engine::update_config(|c| c.show_hud = next, false, false);
+                    last_mtime =
+                        sync_cfg_field(&path, &[("show_hud", if next { "true" } else { "false" })]);
+                    log(&format!(
+                        "HUD toggled {} via {}",
+                        if next { "ON" } else { "OFF" },
+                        cfg_now.hud_toggle_key
+                    ));
+                    force_sync = true;
+                }
+                hud_key_was_down = down;
+            } else {
+                hud_key_was_down = false;
             }
-            hud_visible = true;
-        } else if hud_visible {
-            api.hud_clear(PLUGIN_ID);
-            last_hud_json.clear();
-            hud_visible = false;
+        } else {
+            hud_key_was_down = false;
         }
 
-        std::thread::sleep(Duration::from_millis(250));
+        if force_sync || tick == 0 {
+            let mt = file_mtime(&path);
+            if mt != last_mtime {
+                last_mtime = mt;
+                apply_cfg_from_disk(&path);
+                last_api_key = engine::get_config().api_key;
+            }
+
+            let cfg = engine::get_config();
+            let snap = engine::get_ui_snapshot();
+
+            // Sync back API key (e.g. from "Request free key") and status_line to sweepy.cfg.
+            let status = status_summary(&snap, &cfg);
+            let mut updates: Vec<(&str, &str)> = Vec::new();
+            if status != last_status {
+                updates.push(("status_line", &status));
+            }
+            if cfg.api_key != last_api_key {
+                updates.push(("api_key", &cfg.api_key));
+            }
+            if !updates.is_empty() {
+                last_mtime = sync_cfg_field(&path, &updates);
+                last_status = status;
+                last_api_key = cfg.api_key.clone();
+            }
+
+            // Push declarative HUD JSON only when visibility or content changes.
+            let want_hud = cfg.enabled && cfg.show_hud;
+            if want_hud {
+                let json = hud::build_hud_json(&snap, &cfg);
+                if json != last_hud_json {
+                    api.hud_set_json(PLUGIN_ID, &json);
+                    last_hud_json = json;
+                }
+                hud_visible = true;
+            } else if hud_visible {
+                api.hud_clear(PLUGIN_ID);
+                last_hud_json.clear();
+                hud_visible = false;
+            }
+        }
+
+        tick = (tick + 1) % 5;
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -398,10 +468,20 @@ mod tests {
         let mut kv = parse_kv(DEFAULT_CFG);
         assert!(!parse_bool(kv_get(&kv, "enabled").unwrap(), true));
         assert!(!parse_bool(kv_get(&kv, "show_hud").unwrap(), true));
+        assert_eq!(kv_get(&kv, "hud_toggle_key"), Some("End"));
         kv_set(&mut kv, "custom_key", "keep_me");
         kv_set(&mut kv, "enabled", "true");
         let back = parse_kv(&serialize_kv(&kv));
         assert_eq!(kv_get(&back, "enabled"), Some("true"));
         assert_eq!(kv_get(&back, "custom_key"), Some("keep_me"));
+    }
+
+    #[test]
+    fn parse_vk_handles_named_and_hex_keys() {
+        assert_eq!(parse_vk("End"), Some(0x23));
+        assert_eq!(parse_vk("home"), Some(0x24));
+        assert_eq!(parse_vk("F9"), Some(0x78));
+        assert_eq!(parse_vk("None"), None);
+        assert_eq!(parse_vk("0x23"), Some(0x23));
     }
 }
