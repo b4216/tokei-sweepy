@@ -187,6 +187,16 @@ pub fn build_hud_json(snap: &UiSnapshot, cfg: &SweepyConfig) -> String {
 
     // 5. Compact action row
     blocks.push(json!({ "type": "separator" }));
+    let ap_on = crate::autoplay::is_enabled();
+    let ap_lbl = if ap_on {
+        if cfg.autoplay_dry_run {
+            "Auto: Dry [F8]"
+        } else {
+            "Auto: On [F8]"
+        }
+    } else {
+        "Auto: Off [F8]"
+    };
     let mode_lbl = if cfg.mode == "parent_farmer" {
         "Mode: Parent"
     } else {
@@ -200,12 +210,22 @@ pub fn build_hud_json(snap: &UiSnapshot, cfg: &SweepyConfig) -> String {
     blocks.push(json!({
         "type": "buttons",
         "items": [
-            { "label": "Re-ask", "action": "reask", "primary": true },
+            { "label": ap_lbl, "action": "toggle_autoplay", "primary": ap_on },
+            { "label": "Re-ask", "action": "reask", "primary": !ap_on },
             { "label": "Reset", "action": "reset" },
             { "label": mode_lbl, "action": "toggle_mode" },
             { "label": sk_lbl, "action": "toggle_skills" }
         ]
     }));
+
+    let ap_status = crate::autoplay::status();
+    if ap_on || ap_status.starts_with("Paused:") {
+        blocks.push(json!({
+            "type": "text",
+            "text": format!("Auto: {}", clean_ascii(&ap_status)),
+            "tone": if ap_on && !cfg.autoplay_dry_run { "good" } else { "warn" },
+        }));
+    }
 
     json!({
         "title": "Sweepy Advisor",
@@ -233,6 +253,7 @@ mod tests {
                 extra_lines: vec![],
                 highlight_facility: Some(0),
                 highlight_choice_slot: Some(1),
+                action: crate::engine::AdviceAction::None,
             },
             telemetry: TelemetrySnap {
                 active: true,
@@ -260,6 +281,7 @@ mod tests {
                 gm_fragments: 9,
                 live_perf: [0; 5],
                 live_mastered: 0,
+                running_style: 0,
             },
             event_view: Some(EventViewSnap {
                 story_id: 100,

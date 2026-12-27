@@ -4,11 +4,13 @@
 //! Subscribes to decrypted game msgpack via Tokei's C-ABI callbacks and renders a
 //! clean declarative floating HUD inside Tokei's ImGui pass.
 
+mod autoplay;
 mod catalog;
 mod client;
 mod engine;
 mod host;
 mod hud;
+mod il2cpp;
 mod msgpack;
 mod stripper;
 
@@ -30,12 +32,21 @@ auto_ask=true
 mode=scoremaxxer
 advise_skills=false
 burn_clocks=false
+autoplay_dry_run=false
+autoplay_delay_ms=650
 api_url=https://mayano.top/sweepy
 api_key=
 status_line=Disabled
 ";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub fn game_dir() -> PathBuf {
     let mut buf = [0u16; 1024];
@@ -138,6 +149,13 @@ fn apply_cfg_from_disk(path: &Path) {
     let burn_clocks = kv_get(&kv, "burn_clocks")
         .map(|v| parse_bool(v, prev.burn_clocks))
         .unwrap_or(prev.burn_clocks);
+    let autoplay_dry_run = kv_get(&kv, "autoplay_dry_run")
+        .map(|v| parse_bool(v, prev.autoplay_dry_run))
+        .unwrap_or(prev.autoplay_dry_run);
+    let autoplay_delay_ms = kv_get(&kv, "autoplay_delay_ms")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(prev.autoplay_delay_ms)
+        .clamp(250, 3000);
     let mode = kv_get(&kv, "mode")
         .map(|v| {
             if v.eq_ignore_ascii_case("parent_farmer") {
@@ -164,6 +182,8 @@ fn apply_cfg_from_disk(path: &Path) {
             c.auto_ask = auto_ask;
             c.advise_skills = advise_skills;
             c.burn_clocks = burn_clocks;
+            c.autoplay_dry_run = autoplay_dry_run;
+            c.autoplay_delay_ms = autoplay_delay_ms;
             c.mode = mode;
             c.api_url = api_url;
             c.api_key = api_key;
@@ -228,6 +248,14 @@ unsafe extern "C" fn on_request(data: *const u8, len: usize, _ud: *mut c_void) {
     engine::note_request(slice);
 }
 
+unsafe extern "C" fn on_main_thread(_ud: *mut c_void) {
+    autoplay::pump();
+}
+
+unsafe extern "C" fn on_button_update(btn: *mut c_void, _ud: *mut c_void) {
+    autoplay::on_button_update(btn);
+}
+
 unsafe extern "C" fn on_action(ptr: *const u8, len: usize, _ud: *mut c_void) {
     if ptr.is_null() || len == 0 {
         return;
@@ -240,6 +268,13 @@ unsafe extern "C" fn on_action(ptr: *const u8, len: usize, _ud: *mut c_void) {
         "reask" => engine::reask_now(),
         "reset" => engine::reset_session(),
         "request_free_key" => engine::request_free_key(),
+        "toggle_autoplay" => {
+            if host::has_v2() {
+                autoplay::toggle("UI");
+            } else {
+                log("autoplay requires Tokei Plugin API v2");
+            }
+        }
         "toggle_mode" => {
             let next = if engine::get_config().mode == "parent_farmer" {
                 "scoremaxxer"
@@ -277,7 +312,13 @@ fn worker() {
     let _rid = api.register_response_cb(on_response);
     let _qid = api.register_request_cb(on_request);
     let _ = api.register_action_cb(PLUGIN_ID, on_action);
-    log("connected to Tokei Plugin API v1");
+    if host::has_v2() {
+        let _mid = api.register_main_thread_cb(on_main_thread);
+        let _bid = api.register_button_update_cb(on_button_update);
+        log(&format!("connected to Tokei Plugin API v{} (autoplay ready)", api.version));
+    } else {
+        log(&format!("connected to Tokei Plugin API v{} (autoplay unavailable)", api.version));
+    }
 
     let mut last_mtime = file_mtime(&path);
     let mut last_hud_json = String::new();
