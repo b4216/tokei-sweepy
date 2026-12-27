@@ -9,11 +9,13 @@ Standalone **Sweepy Brain** career advisor plugin for [Tokei](https://github.com
 
 ## Install
 
-Requires **Tokei v1.1.0+**.
+Requires **Tokei v1.1.0+** (**Tokei v1.2.0+** for Career Autoplay via Plugin API v2).
 
 1. Copy `sweepy.dll` and `sweepy.menu.cfg` into `<game_dir>\trackside_plugins\`.
 2. Start the game and open **Insert → Plugins → Local plugins → Sweepy Advisor**.
 3. Set your API key (or click **Request free key**), then enable **Enable Sweepy Advisor** and **Show floating HUD**.
+
+Career Autoplay (Grand Masters & Grand Live) always starts **OFF** on boot. Toggle it with **`F8`**, the floating HUD button, or the **Local plugins** menu. Dry-run mode and action delay are configurable in `sweepy.menu.cfg`. Parent Farmer mode includes the **Dirt G1 Circuit (24)** schedule preset (16 Turf + 8 Dirt G1s).
 
 Settings are stored in `<game_dir>\trackside_plugins\sweepy.cfg`.
 
