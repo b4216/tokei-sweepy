@@ -1,10 +1,10 @@
-//! Unslopped declarative HUD builder for Tokei Plugin API v1.
+//! Compact Sweepy Advisor HUD builder for Tokei Plugin API v2.
 //!
 //! Outputs clean, strictly ASCII/Latin-safe JSON matching Tokei's `HudSpec` schema:
-//! - Calm hierarchy: recommendation headline -> concise detail -> turn telemetry ->
-//!   5-facility chips (only the recommended facility highlighted) -> event choices ->
-//!   compact action row.
-//! - Zero non-Latin glyphs (no `★` that renders as `?` in Inter Medium).
+//! - Solid silk title bar ("Sweepy Advisor")
+//! - `hero_grid`: bold vertically centered recommendation headline (+ actionable detail only
+//!   when needed) on the left, strictly aligned 2-column button grid on the right.
+//! - `panel`: recessed dark box rendered ONLY during multi-choice career events.
 
 use serde_json::{json, Value as J};
 
@@ -30,164 +30,134 @@ pub fn clean_ascii(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn mood_label(mood: i64) -> (&'static str, &'static str) {
-    match mood {
-        5 => ("Great", "good"),
-        4 => ("Good", "accent"),
-        3 => ("Normal", "text"),
-        2 => ("Bad", "warn"),
-        1 => ("Awful", "bad"),
-        _ => ("--", "dim"),
+/// Convert verbose ALL-CAPS engine headlines into short, calm title-case labels.
+fn format_headline(raw: &str, subline: &str, highlight_choice: Option<i32>) -> String {
+    let up = raw.trim().to_ascii_uppercase();
+    if let Some(slot) = highlight_choice {
+        if up.starts_with("PICK CHOICE") {
+            let lock = if up.contains("[LOCKED]") { " [Locked]" } else { "" };
+            return format!("Event: Choice {slot}{lock}");
+        }
     }
+    match up.as_str() {
+        "TRAIN SPEED" => return "Train Speed".into(),
+        "TRAIN STAMINA" => return "Train Stamina".into(),
+        "TRAIN POWER" => return "Train Power".into(),
+        "TRAIN GUTS" => return "Train Guts".into(),
+        "TRAIN WIT" => return "Train Wit".into(),
+        "SUMMER SPEED" => return "Summer Speed".into(),
+        "SUMMER STAMINA" => return "Summer Stamina".into(),
+        "SUMMER POWER" => return "Summer Power".into(),
+        "SUMMER GUTS" => return "Summer Guts".into(),
+        "SUMMER WIT" => return "Summer Wit".into(),
+        "REST" => return "Rest".into(),
+        "INFIRMARY" => return "Infirmary".into(),
+        "RACE" => return "Race".into(),
+        "SUMMER REST / OUTING" => return "Summer Rest".into(),
+        "RECREATION (SOLO OUTING)" => return "Recreation".into(),
+        "PAL / GROUP OUTING" => {
+            if let Some(rest) = subline.strip_prefix("Choose Recreation -> ") {
+                let target = clean_ascii(rest);
+                if !target.is_empty() && !target.to_ascii_lowercase().starts_with("pal /") {
+                    return format!("Recreation: {target}");
+                }
+            }
+            return "Pal Outing".into();
+        }
+        "CONTINUE EVENT" | "CONTINUE EVENT (TAP THROUGH)" => return "Continue Event".into(),
+        "START GRAND LIVE CONCERT" => return "Start Concert".into(),
+        "ASKING SWEEPY..." => return "Thinking...".into(),
+        "FINISH CAREER" => return "Finish Career".into(),
+        "PROCEED (SKILL BUY SKIPPED)" => return "Skip Skills".into(),
+        "NO SKILLS TO BUY" => return "No Skills to Buy".into(),
+        "CONFIRM SKILL EVOLUTION" => return "Confirm Evolution".into(),
+        _ => {}
+    }
+
+    if let Some(rest) = up.strip_prefix("ENTER RACE: ") {
+        let orig = raw.trim().get(12..).unwrap_or(rest);
+        return format!("Enter Race: {}", clean_ascii(orig));
+    }
+    if let Some(rest) = up.strip_prefix("START RACE: ") {
+        let orig = raw.trim().get(12..).unwrap_or(rest);
+        return format!("Start Race: {}", clean_ascii(orig));
+    }
+    if let Some(rest) = up.strip_prefix("FINISH RACE: ") {
+        let orig = raw.trim().get(13..).unwrap_or(rest);
+        return format!("Finish Race: {}", clean_ascii(orig));
+    }
+    if let Some(rest) = up.strip_prefix("ACTIVATE ") {
+        let name = rest
+            .split_whitespace()
+            .map(|w| {
+                let mut chs = w.chars();
+                match chs.next() {
+                    Some(c) => format!("{}{}", c, chs.as_str().to_ascii_lowercase()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("Activate {}", clean_ascii(&name));
+    }
+    clean_ascii(raw)
 }
 
-/// Build the declarative HUD JSON payload pushed to `trackside_hud_set_json`.
+/// Build the compact declarative HUD JSON payload pushed to `trackside_hud_set_json`.
 pub fn build_hud_json(snap: &UiSnapshot, cfg: &SweepyConfig) -> String {
+    let ap_on = crate::autoplay::is_enabled();
+    let ap_status = crate::autoplay::status();
+    build_hud_json_inner(snap, cfg, ap_on, &ap_status)
+}
+
+fn build_hud_json_inner(
+    snap: &UiSnapshot,
+    cfg: &SweepyConfig,
+    ap_on: bool,
+    ap_status: &str,
+) -> String {
     let visible = cfg.enabled && cfg.show_hud;
     let mut blocks: Vec<J> = Vec::new();
 
-    // 1. Primary recommendation / status headline
-    let (headline, head_tone) = if !cfg.enabled {
-        ("Disabled".to_string(), "dim")
+    // 1. Headline + actionable detail only (empty for normal non-event recommendations)
+    let (headline, head_tone, detail) = if !cfg.enabled {
+        ("Disabled".to_string(), "dim", String::new())
     } else if snap.brain_status == "no_key" || cfg.api_key.trim().is_empty() {
-        ("API key required".to_string(), "warn")
+        (
+            "API key required".to_string(),
+            "warn",
+            "Add key under Plugins -> Sweepy Advisor".to_string(),
+        )
     } else if snap.brain_status == "error" {
         let msg = if snap.advice.headline.is_empty() {
             &snap.brain_detail
         } else {
             &snap.advice.headline
         };
-        (clean_ascii(msg), "bad")
+        let det = if !snap.brain_detail.is_empty() && snap.brain_detail != *msg {
+            clean_ascii(&snap.brain_detail)
+        } else {
+            String::new()
+        };
+        (clean_ascii(msg), "bad", det)
     } else if snap.brain_status == "working" {
-        ("Thinking...".to_string(), "accent")
+        ("Thinking...".to_string(), "accent", String::new())
     } else if !snap.advice.headline.is_empty() {
-        (clean_ascii(&snap.advice.headline), "good")
+        let hl = format_headline(
+            &snap.advice.headline,
+            &snap.advice.subline,
+            snap.advice.highlight_choice_slot,
+        );
+        let det = if ap_on || ap_status.starts_with("Paused:") {
+            format!("Auto: {}", clean_ascii(&ap_status))
+        } else {
+            String::new()
+        };
+        (hl, "good", det)
     } else {
-        ("Waiting for turn data".to_string(), "dim")
+        ("Waiting for turn".to_string(), "dim", String::new())
     };
 
-    blocks.push(json!({
-        "type": "header",
-        "text": headline,
-        "tone": head_tone,
-    }));
-
-    // 2. Concise reason / subline (omitted when empty)
-    if !snap.advice.subline.trim().is_empty() {
-        blocks.push(json!({
-            "type": "text",
-            "text": clean_ascii(&snap.advice.subline),
-            "tone": "dim",
-        }));
-    }
-    for extra in snap.advice.extra_lines.iter().take(2) {
-        let line = clean_ascii(extra);
-        if !line.is_empty() {
-            blocks.push(json!({
-                "type": "text",
-                "text": line,
-                "tone": "text",
-            }));
-        }
-    }
-
-    // 3. Turn telemetry (only when inside an active career)
-    let t = &snap.telemetry;
-    if t.active {
-        blocks.push(json!({ "type": "separator" }));
-        let (mood_txt, mood_tone) = mood_label(t.mood);
-        let scen = if t.scenario_label.is_empty() {
-            String::new()
-        } else {
-            format!(" | {}", clean_ascii(&t.scenario_label))
-        };
-        blocks.push(json!({
-            "type": "kv",
-            "label": "Turn",
-            "value": format!("{} | Energy {}/{}{}", t.turn, t.vital, t.max_vital, scen),
-            "tone": "text",
-        }));
-        blocks.push(json!({
-            "type": "kv",
-            "label": "Mood",
-            "value": format!("{mood_txt} | SP {} | Fans {}", t.sp, t.fans),
-            "tone": mood_tone,
-        }));
-
-        if t.scenario_id == 5 {
-            let active_g = if t.gm_active_goddess.is_empty() {
-                String::new()
-            } else {
-                format!(" | {}", clean_ascii(&t.gm_active_goddess))
-            };
-            blocks.push(json!({
-                "type": "kv",
-                "label": "Goddesses",
-                "value": format!(
-                    "R:{} B:{} Y:{} | Frags {}/15{}",
-                    t.gm_levels[0], t.gm_levels[1], t.gm_levels[2], t.gm_fragments, active_g
-                ),
-                "tone": "gold",
-            }));
-        } else if t.scenario_id == 3 {
-            blocks.push(json!({
-                "type": "kv",
-                "label": "Live",
-                "value": format!(
-                    "Da:{} Pa:{} Vo:{} Vi:{} Me:{} | Songs {}",
-                    t.live_perf[0], t.live_perf[1], t.live_perf[2], t.live_perf[3], t.live_perf[4],
-                    t.live_mastered
-                ),
-                "tone": "pink",
-            }));
-        }
-
-        // Compact 5-facility strip — only the recommended facility is highlighted.
-        let labels = ["SPD", "STA", "POW", "GUT", "WIT"];
-        let mut chips = Vec::with_capacity(5);
-        for idx in 0..5 {
-            let f = &t.facilities[idx];
-            let (cur, _cap) = t.stats[idx];
-            let fail_s = if f.fail > 0 {
-                format!(" {}%", f.fail)
-            } else {
-                String::new()
-            };
-            let is_pick = snap.advice.highlight_facility == Some(idx);
-            chips.push(json!({
-                "text": format!("{} {} ({:+}{})", labels[idx], cur, f.stat, fail_s),
-                "tone": if is_pick { "good" } else { "dim" },
-                "highlight": is_pick,
-            }));
-        }
-        blocks.push(json!({
-            "type": "chips",
-            "items": chips,
-        }));
-    }
-
-    // 4. Active multi-choice event panel
-    if let Some(ev) = &snap.event_view {
-        blocks.push(json!({ "type": "separator" }));
-        blocks.push(json!({
-            "type": "header",
-            "text": format!("Event: {}", clean_ascii(&ev.title)),
-            "tone": "accent",
-        }));
-        for ch in &ev.choices {
-            let is_pick = snap.advice.highlight_choice_slot == Some(ch.slot);
-            let prefix = if is_pick { "> " } else { "  " };
-            blocks.push(json!({
-                "type": "text",
-                "text": format!("{prefix}Choice {}: {}", ch.slot, clean_ascii(&ch.summary)),
-                "tone": if is_pick { "good" } else { "dim" },
-            }));
-        }
-    }
-
-    // 5. Compact action row
-    blocks.push(json!({ "type": "separator" }));
-    let ap_on = crate::autoplay::is_enabled();
     let ap_lbl = if ap_on {
         if cfg.autoplay_dry_run {
             "Auto: Dry [F8]"
@@ -195,7 +165,7 @@ pub fn build_hud_json(snap: &UiSnapshot, cfg: &SweepyConfig) -> String {
             "Auto: On [F8]"
         }
     } else {
-        "Auto: Off [F8]"
+        "Auto [F8]"
     };
     let mode_lbl = if cfg.mode == "parent_farmer" {
         "Mode: Parent"
@@ -207,30 +177,44 @@ pub fn build_hud_json(snap: &UiSnapshot, cfg: &SweepyConfig) -> String {
     } else {
         "Skills: Off"
     };
+
     blocks.push(json!({
-        "type": "buttons",
-        "items": [
+        "type": "hero_grid",
+        "headline": headline,
+        "detail": detail,
+        "tone": head_tone,
+        "buttons": [
             { "label": ap_lbl, "action": "toggle_autoplay", "primary": ap_on },
             { "label": "Re-ask", "action": "reask", "primary": !ap_on },
-            { "label": "Reset", "action": "reset" },
             { "label": mode_lbl, "action": "toggle_mode" },
-            { "label": sk_lbl, "action": "toggle_skills" }
+            { "label": sk_lbl, "action": "toggle_skills" },
+            { "label": "Reset", "action": "reset" }
         ]
     }));
 
-    let ap_status = crate::autoplay::status();
-    if ap_on || ap_status.starts_with("Paused:") {
+    // 2. Event-only recessed dark box
+    if let Some(ev) = &snap.event_view {
+        let mut lines = Vec::with_capacity(ev.choices.len());
+        for ch in &ev.choices {
+            let is_pick = snap.advice.highlight_choice_slot == Some(ch.slot);
+            let prefix = if is_pick { "> " } else { "  " };
+            lines.push(json!({
+                "text": format!("{prefix}Choice {}: {}", ch.slot, clean_ascii(&ch.summary)),
+                "tone": if is_pick { "good" } else { "dim" },
+            }));
+        }
         blocks.push(json!({
-            "type": "text",
-            "text": format!("Auto: {}", clean_ascii(&ap_status)),
-            "tone": if ap_on && !cfg.autoplay_dry_run { "good" } else { "warn" },
+            "type": "panel",
+            "title": format!("Event: {}", clean_ascii(&ev.title)),
+            "title_tone": "accent",
+            "lines": lines,
         }));
     }
 
     json!({
         "title": "Sweepy Advisor",
         "visible": visible,
-        "width": 380,
+        "width": 360,
         "blocks": blocks,
     })
     .to_string()
@@ -242,17 +226,17 @@ mod tests {
     use crate::engine::{AdviceSnap, EventChoiceSnap, EventViewSnap, FacilityGain, TelemetrySnap};
     use std::collections::VecDeque;
 
-    fn sample_snap() -> UiSnapshot {
+    fn sample_snap(with_event: bool) -> UiSnapshot {
         UiSnapshot {
             brain_status: "ready".into(),
             brain_detail: String::new(),
             advice: AdviceSnap {
-                category: "train".into(),
-                headline: "Train Speed (rainbow)".into(),
-                subline: "Strongest stat gain · low failure risk".into(),
+                category: if with_event { "event" } else { "train" }.into(),
+                headline: if with_event { "PICK CHOICE #2" } else { "TRAIN SPEED" }.into(),
+                subline: "Strongest stat gain".into(),
                 extra_lines: vec![],
-                highlight_facility: Some(0),
-                highlight_choice_slot: Some(1),
+                highlight_facility: if with_event { None } else { Some(0) },
+                highlight_choice_slot: if with_event { Some(2) } else { None },
                 action: crate::engine::AdviceAction::None,
             },
             telemetry: TelemetrySnap {
@@ -283,42 +267,49 @@ mod tests {
                 live_mastered: 0,
                 running_style: 0,
             },
-            event_view: Some(EventViewSnap {
-                story_id: 100,
-                title: "Extra Training ★".into(),
-                choices: vec![
-                    EventChoiceSnap { slot: 1, summary: "Energy +20".into() },
-                    EventChoiceSnap { slot: 2, summary: "SPD +10".into() },
-                ],
-            }),
+            event_view: if with_event {
+                Some(EventViewSnap {
+                    story_id: 100,
+                    title: "Extra Training \u{2605}".into(),
+                    choices: vec![
+                        EventChoiceSnap { slot: 1, summary: "Energy +20".into() },
+                        EventChoiceSnap { slot: 2, summary: "SPD +10".into() },
+                    ],
+                })
+            } else {
+                None
+            },
             logs: VecDeque::new(),
         }
     }
 
     #[test]
-    fn hud_json_is_valid_ascii_and_highlights_single_facility() {
+    fn hud_json_uses_hero_grid_and_event_panel_only_for_events() {
         let mut cfg = SweepyConfig::default();
         cfg.enabled = true;
         cfg.show_hud = true;
         cfg.api_key = "sk-test".into();
 
-        let raw = build_hud_json(&sample_snap(), &cfg);
-        assert!(raw.is_ascii(), "HUD JSON must be ASCII-safe for Inter Medium: {raw}");
-        assert!(!raw.contains('\u{2605}'));
-        let v: J = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(v["visible"], true);
-        let blocks = v["blocks"].as_array().expect("blocks array");
-        let chips_block = blocks
-            .iter()
-            .find(|b| b["type"] == "chips")
-            .expect("chips block");
-        let highlights = chips_block["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["highlight"] == true)
-            .count();
-        assert_eq!(highlights, 1);
+        // Training: hero_grid only, no subtitle, no panel
+        let raw_train = build_hud_json_inner(&sample_snap(false), &cfg, false, "");
+        assert!(raw_train.is_ascii());
+        let vt: J = serde_json::from_str(&raw_train).unwrap();
+        let blocks = vt["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "hero_grid");
+        assert_eq!(blocks[0]["headline"], "Train Speed");
+        assert_eq!(blocks[0]["detail"], "");
+        assert_eq!(blocks[0]["buttons"].as_array().unwrap().len(), 5);
+
+        // Event: hero_grid + recessed panel, ASCII-safe
+        let raw_ev = build_hud_json_inner(&sample_snap(true), &cfg, false, "");
+        assert!(raw_ev.is_ascii());
+        assert!(!raw_ev.contains('\u{2605}'));
+        let ve: J = serde_json::from_str(&raw_ev).unwrap();
+        let eblocks = ve["blocks"].as_array().unwrap();
+        assert_eq!(eblocks.len(), 2);
+        assert_eq!(eblocks[0]["headline"], "Event: Choice 2");
+        assert_eq!(eblocks[1]["type"], "panel");
     }
 
     #[test]
@@ -326,8 +317,8 @@ mod tests {
         let cfg = SweepyConfig::default();
         assert!(!cfg.enabled);
         assert!(!cfg.show_hud);
-        let raw = build_hud_json(&sample_snap(), &cfg);
-        let v: J = serde_json::from_str(&raw).expect("valid JSON");
+        let raw = build_hud_json(&sample_snap(false), &cfg);
+        let v: J = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["visible"], false);
     }
 }
