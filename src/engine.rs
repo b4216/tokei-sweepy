@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -19,8 +20,9 @@ use serde_json::{json, Map as JsonMap, Value as J};
 
 use crate::msgpack::to_json;
 use crate::autoplay;
-use crate::catalog::catalog;
+use crate::catalog::{self, catalog};
 use crate::client::{self, BrainError};
+use crate::gemini;
 use crate::stripper::{canonical_json_sha256, decode_player_rank, sha256_hex, strip_career_state};
 
 pub const DEFAULT_API_URL: &str = "https://mayano.top/sweepy";
@@ -65,7 +67,7 @@ const CAREER_SIGNAL_KEYS: &[&str] = &[
 ];
 
 fn slog(msg: &str) {
-    crate::log(msg);
+    crate::log(&format!("[sweepy] {msg}"));
 }
 
 // ── Persisted Config (`trackside-sweepy.json`) ───────────────────────────────
@@ -107,7 +109,11 @@ pub struct SweepyConfig {
     pub advise_skills: bool,
     pub auto_ask: bool,
     pub mode: String, // "scoremaxxer" | "parent_farmer"
+    pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
+    pub strategy_coach: gemini::StrategyCoachConfig,
+    pub pause_after_first_inspo: bool,
+    pub pause_on_restart_pace: bool,
     pub autoplay_dry_run: bool,
     pub autoplay_delay_ms: u64,
 }
@@ -134,7 +140,11 @@ impl Default for SweepyConfig {
             advise_skills: false,
             auto_ask: true,
             mode: "scoremaxxer".into(),
+            force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
+            strategy_coach: gemini::StrategyCoachConfig::default(),
+            pause_after_first_inspo: true,
+            pause_on_restart_pace: false,
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
         }
@@ -265,7 +275,7 @@ pub fn build_parent_brain_options(raw: &ParentConfig) -> JsonMap<String, J> {
 }
 
 fn config_path() -> std::path::PathBuf {
-    crate::game_dir().join("trackside_plugins").join("sweepy-state.json")
+    crate::game_dir().join("trackside-sweepy.json")
 }
 
 fn load_config() -> SweepyConfig {
@@ -290,6 +300,7 @@ fn load_config() -> SweepyConfig {
         "scoremaxxer".into()
     };
     cfg.parent_config = normalize_parent_config(&cfg.parent_config);
+    gemini::normalize_coach_config(&mut cfg.strategy_coach);
     cfg.autoplay_delay_ms = cfg.autoplay_delay_ms.clamp(250, 3000);
     cfg
 }
@@ -335,6 +346,7 @@ pub struct TelemetrySnap {
     pub live_perf: [i64; 5],
     pub live_mastered: usize,
     pub running_style: i64,
+    pub pace_checkpoint: Option<gemini::PaceCheckpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +545,7 @@ pub fn update_config<F: FnOnce(&mut SweepyConfig)>(f: F, reset_session: bool, re
     if let Ok(mut c) = config_lock().lock() {
         f(&mut c);
         c.parent_config = normalize_parent_config(&c.parent_config);
+        gemini::normalize_coach_config(&mut c.strategy_coach);
         c.autoplay_delay_ms = c.autoplay_delay_ms.clamp(250, 3000);
         c.api_key = c.api_key.trim().to_string();
         c.api_url = c.api_url.trim().trim_end_matches('/').to_string();
@@ -576,9 +589,7 @@ fn send_cmd(msg: EngineMsg) {
 pub fn init() {
     let _ = config_lock();
     let _ = ensure_engine();
-    if is_enabled() {
-        send_cmd(EngineMsg::CheckBrain);
-    }
+    send_cmd(EngineMsg::CheckBrain);
 }
 
 /// Called from `response_hook::on_response` (non-blocking).
@@ -689,7 +700,7 @@ fn scenario_label(id: i64) -> &'static str {
     }
 }
 
-fn goddess_label(id: i64) -> &'static str {
+pub(crate) fn goddess_label(id: i64) -> &'static str {
     match id {
         9040 => "Darley Arabian (Red)",
         9041 => "Godolphin Barb (Blue)",
@@ -720,7 +731,7 @@ fn cmd_facility_idx(cmd_id: i64) -> Option<usize> {
     }
 }
 
-fn j_i64(v: Option<&J>) -> i64 {
+pub(crate) fn j_i64(v: Option<&J>) -> i64 {
     v.and_then(|x| {
         x.as_i64()
             .or_else(|| x.as_u64().map(|u| u as i64))
@@ -729,7 +740,7 @@ fn j_i64(v: Option<&J>) -> i64 {
     .unwrap_or(0)
 }
 
-fn event_choices(ev: &J) -> Vec<&J> {
+pub(crate) fn event_choices(ev: &J) -> Vec<&J> {
     if let Some(arr) = ev
         .get("event_contents_info")
         .and_then(|c| c.get("choice_array"))
@@ -844,6 +855,11 @@ struct EngineState {
     last_advised_race: Option<AdvisedRace>,
     last_advice_was_skills: bool,
 
+    // First Inspiration pause & Pace checkpoint logging (reset per career)
+    saw_first_inspo: bool,
+    paused_after_first_inspo: bool,
+    last_logged_pace_cp: i64,
+
     // Async coordination
     last_fingerprint: Option<String>,
     active_cancel: Option<Arc<AtomicBool>>,
@@ -889,12 +905,17 @@ impl EngineState {
         self.last_advised_race = None;
         self.last_fingerprint = None;
         self.resume_pending = true;
+        self.saw_first_inspo = false;
+        self.paused_after_first_inspo = false;
+        self.last_logged_pace_cp = 0;
+        gemini::reset_session();
     }
 
     fn reset_session(&mut self) {
         if let Some(c) = &self.active_cancel {
             c.store(true, Ordering::Relaxed);
         }
+        gemini::reset_session();
         self.resume_pending = true;
         self.last_fingerprint = None;
         self.pending_drained_stories.clear();
@@ -1292,6 +1313,53 @@ impl EngineState {
             .get("chara_info")
             .map(|c| j_i64(c.get("turn")))
             .unwrap_or(0);
+
+        // Pause Autoplay right after First Inspiration (Classic Early Apr, T30->T31) to buy Ramonu skills
+        if cur_turn > 0 && cur_turn <= 36 {
+            let inspo_now = current_events.iter().any(|ev| {
+                let eid = j_i64(ev.get("event_id"));
+                let sid = j_i64(ev.get("story_id"));
+                matches!(eid, 7040 | 7044 | 7045)
+                    || sid == 400000040
+                    || (sid > 0 && catalog().story_name(sid).eq_ignore_ascii_case("Inspiration"))
+            });
+            if inspo_now {
+                self.saw_first_inspo = true;
+            } else if self.saw_first_inspo && !self.paused_after_first_inspo && current_events.is_empty() {
+                self.paused_after_first_inspo = true;
+                let cfg = get_config();
+                if cfg.pause_after_first_inspo && autoplay::is_enabled() {
+                    autoplay::set_enabled(
+                        false,
+                        "First Inspiration complete — buy Ramonu skills (F8 to resume)",
+                    );
+                    push_log(format!(
+                        "T{cur_turn}: Paused Autoplay after First Inspiration — buy Ramonu skills (press F8 to resume)"
+                    ));
+                }
+            }
+        }
+
+        // Log Run Pace Checkpoint once at each milestone (T24, T37, T48, T61, T72) & optionally auto-pause on Restart
+        if matches!(cur_turn, 24 | 37 | 48 | 61 | 72) && self.last_logged_pace_cp < cur_turn {
+            let cp_opt = ui_lock()
+                .lock()
+                .ok()
+                .and_then(|u| u.telemetry.pace_checkpoint.clone());
+            if let Some(cp) = cp_opt {
+                if cp.checkpoint_turn == cur_turn {
+                    self.last_logged_pace_cp = cur_turn;
+                    push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
+                    let cfg = get_config();
+                    if cp.verdict == "restart" && cfg.pause_on_restart_pace && autoplay::is_enabled() {
+                        autoplay::set_enabled(
+                            false,
+                            &format!("{} — review or restart run (F8 to resume)", cp.headline),
+                        );
+                    }
+                }
+            }
+        }
         let sm_cid = self
             .state
             .get("chara_info")
@@ -1310,6 +1378,16 @@ impl EngineState {
 
         // Mid-race rank prediction
         if let Some(scen_b64) = inc_scen.as_ref().and_then(|v| v.as_str()) {
+            let is_venus_race = inc_vds
+                .and_then(|v| v.get("race_start_info").or_else(|| v.get("race_scenario")))
+                .filter(|v| !v.is_null())
+                .is_some()
+                || self
+                    .state
+                    .get("venus_data_set")
+                    .and_then(|v| v.get("race_start_info"))
+                    .filter(|v| !v.is_null())
+                    .is_some();
             let rsi_full = inc_rsi
                 .as_ref()
                 .or_else(|| self.state.get("race_start_info").filter(|v| v.is_object()))
@@ -1320,45 +1398,57 @@ impl EngineState {
                         .filter(|v| v.is_object())
                 });
             if let Some(horses) = rsi_full.and_then(|r| r.get("race_horse_data")).and_then(|a| a.as_array()) {
-                if sm_cid > 0 {
-                    if let Some(rank) = decode_player_rank(scen_b64, horses, sm_cid) {
-                        self.in_race_rank = rank;
-                        let cfg = get_config();
-                        let (mandatory, target_rank) = self
-                            .last_advised_race
-                            .as_ref()
-                            .map(|r| (r.mandatory, r.target_rank))
-                            .unwrap_or((false, 18));
-                        let clock_limit = if cfg.burn_clocks { 1 } else { target_rank };
-                        let adv = if mandatory && rank > clock_limit {
-                            AdviceSnap {
-                                category: "infirmary".into(),
-                                headline: format!("PREDICTED FINISH: P{rank} — USE ALARM CLOCK!"),
-                                subline: format!("Goal requires P{clock_limit} or better"),
-                                action: AdviceAction::RacePrediction {
-                                    predicted_rank: rank,
-                                    clock_limit,
-                                    alarm_clock: true,
-                                },
-                                ..Default::default()
-                            }
-                        } else {
-                            AdviceSnap {
-                                category: "race".into(),
-                                headline: format!("RACE RUNNING · PREDICTED FINISH: P{rank}"),
-                                subline: "Wait for race to finish and tap through results".into(),
-                                action: AdviceAction::RacePrediction {
-                                    predicted_rank: rank,
-                                    clock_limit,
-                                    alarm_clock: false,
-                                },
-                                ..Default::default()
-                            }
-                        };
-                        self.last_advice_was_skills = false;
-                        set_advice(adv);
-                        return;
+                if let Some(rank) = decode_player_rank(scen_b64, horses, sm_cid) {
+                    self.in_race_rank = rank;
+                    let cfg = get_config();
+                    let (mut mandatory, mut target_rank) = self
+                        .last_advised_race
+                        .as_ref()
+                        .map(|r| (r.mandatory, r.target_rank))
+                        .unwrap_or((false, 18));
+                    // Grand Masters end-of-year / finals races (Growth Race, WBC, SWBC, GM Final)
+                    // are always must-win 1st-place races: pause & hand over to clock if P2+!
+                    if is_venus_race {
+                        mandatory = true;
+                        target_rank = 1;
                     }
+                    let clock_limit = if cfg.burn_clocks { 1 } else { target_rank };
+                    let adv = if mandatory && rank > clock_limit {
+                        let race_tag = if is_venus_race {
+                            "GM Race requires 1st"
+                        } else {
+                            "Goal requires better finish"
+                        };
+                        push_log(format!(
+                            "T{cur_turn}: PREDICTED FINISH: P{rank} — USE ALARM CLOCK! ({race_tag}, goal <= P{clock_limit})"
+                        ));
+                        AdviceSnap {
+                            category: "infirmary".into(),
+                            headline: format!("PREDICTED FINISH: P{rank} — USE ALARM CLOCK!"),
+                            subline: format!("{race_tag} (goal <= P{clock_limit}) — click Try Again or Next manually"),
+                            action: AdviceAction::RacePrediction {
+                                predicted_rank: rank,
+                                clock_limit,
+                                alarm_clock: true,
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        AdviceSnap {
+                            category: "race".into(),
+                            headline: format!("RACE RUNNING · PREDICTED FINISH: P{rank}"),
+                            subline: "Wait for race to finish and tap through results".into(),
+                            action: AdviceAction::RacePrediction {
+                                predicted_rank: rank,
+                                clock_limit,
+                                alarm_clock: false,
+                            },
+                            ..Default::default()
+                        }
+                    };
+                    self.last_advice_was_skills = false;
+                    set_advice(adv);
+                    return;
                 }
             }
         }
@@ -1464,6 +1554,17 @@ impl EngineState {
                 .unwrap_or(0);
         }
 
+        let turn_val = j_i64(chara.get("turn"));
+        let stats_arr = [
+            (j_i64(chara.get("speed")), j_i64(chara.get("max_speed")).max(1200)),
+            (j_i64(chara.get("stamina")), j_i64(chara.get("max_stamina")).max(1200)),
+            (j_i64(chara.get("power")), j_i64(chara.get("max_power")).max(1200)),
+            (j_i64(chara.get("guts")), j_i64(chara.get("max_guts")).max(1200)),
+            (j_i64(chara.get("wiz")), j_i64(chara.get("max_wiz")).max(1200)),
+        ];
+        let bp_now = get_config().strategy_coach.blueprint;
+        let pace_checkpoint = gemini::evaluate_run_pace(turn_val, stats_arr, &bp_now);
+
         let snap = TelemetrySnap {
             active: true,
             card_id,
@@ -1471,19 +1572,13 @@ impl EngineState {
             chara_name: cat.chara_name(card_id),
             scenario_id: self.scenario_id,
             scenario_label: scenario_label(self.scenario_id).into(),
-            turn: j_i64(chara.get("turn")),
+            turn: turn_val,
             vital: j_i64(chara.get("vital")),
             max_vital: j_i64(chara.get("max_vital")).max(100),
             mood: j_i64(chara.get("motivation")),
             sp: j_i64(chara.get("skill_point")),
             fans: j_i64(chara.get("fans")),
-            stats: [
-                (j_i64(chara.get("speed")), j_i64(chara.get("max_speed")).max(1200)),
-                (j_i64(chara.get("stamina")), j_i64(chara.get("max_stamina")).max(1200)),
-                (j_i64(chara.get("power")), j_i64(chara.get("max_power")).max(1200)),
-                (j_i64(chara.get("guts")), j_i64(chara.get("max_guts")).max(1200)),
-                (j_i64(chara.get("wiz")), j_i64(chara.get("max_wiz")).max(1200)),
-            ],
+            stats: stats_arr,
             facilities: extract_facilities(&self.state),
             gm_levels,
             gm_active_goddess: gm_active,
@@ -1491,6 +1586,7 @@ impl EngineState {
             live_perf,
             live_mastered,
             running_style: j_i64(chara.get("running_style")),
+            pace_checkpoint,
         };
 
         if let Ok(mut u) = ui_lock().lock() {
@@ -2035,17 +2131,72 @@ fn run_decide_worker(
             }
         }
     } else if op == "venus_race_macro" {
+        // Grand Masters scenario races (Growth Race T24, WBC T48, SWBC T72, GM Final)
+        // are always must-win 1st-place races: pause & hand over to clock if we finish P2+.
         if let Ok(mut ar) = shared_advised.lock() {
             *ar = Some(AdvisedRace {
                 turn,
                 program_id: 0,
-                mandatory: burn_clocks,
-                target_rank: if burn_clocks { 1 } else { 18 },
+                mandatory: true,
+                target_rank: 1,
             });
         }
     }
 
-    let adv = format_decision(&dec, &state_snapshot, burn_clocks);
+    let cfg_now = get_config();
+    let base_adv = apply_scoremaxxer_schedule_override(
+        format_decision(&dec, &state_snapshot, burn_clocks),
+        &state_snapshot,
+        turn,
+        &cfg_now,
+    );
+    // Log full-board snapshot (stats, GM pyramid, all 5 facilities + shards + races) for post-run analysis
+    if matches!(
+        base_adv.action,
+        AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+            | AdviceAction::Wisdom
+            | AdviceAction::Race { .. }
+    ) {
+        if let Some(board_line) = gemini::format_board_audit_line(&state_snapshot, turn, scen_id) {
+            crate::log(&board_line);
+        }
+    }
+    let coach_res = gemini::maybe_review_decision(
+        base_adv,
+        &state_snapshot,
+        turn,
+        scen_id,
+        &cfg_now,
+        &cancel,
+    );
+    if is_stale() {
+        return;
+    }
+    let adv = coach_res.advice;
+    if let Some(coach_note) = coach_res.note {
+        push_log(format!("T{turn}: {coach_note}"));
+    }
+    if let AdviceAction::Race {
+        program_id: pid,
+        mandatory,
+        clock_limit,
+        ..
+    } = &adv.action
+    {
+        if *pid > 0 && !*mandatory {
+            if let Ok(mut ar) = shared_advised.lock() {
+                *ar = Some(AdvisedRace {
+                    turn,
+                    program_id: *pid,
+                    mandatory: false,
+                    target_rank: *clock_limit as i32,
+                });
+            }
+        }
+    }
     let log_line = if adv.subline.is_empty() {
         format!("T{turn}: {}", adv.headline)
     } else {
@@ -2056,9 +2207,89 @@ fn run_decide_worker(
     push_log(log_line);
 }
 
+/// Pure helper: when running Scoremaxxer with `force_schedule_in_scoremaxxer = true`, override
+/// normal Home commands (`Training` / `Rest` / `Outing` / `Infirmary`) on turns present in
+/// `parent_config.race_schedule` to enter that scheduled race — while never overriding Goddess
+/// Wisdom, mandatory goal races, events, or race results.
+pub(crate) fn apply_scoremaxxer_schedule_override(
+    advice: AdviceSnap,
+    state: &J,
+    turn: i64,
+    cfg: &SweepyConfig,
+) -> AdviceSnap {
+    if cfg.mode == "parent_farmer" || !cfg.force_schedule_in_scoremaxxer {
+        return advice;
+    }
+    let is_home_action = matches!(
+        advice.action,
+        AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+    );
+    if !is_home_action {
+        return advice;
+    }
+    let eff_turn = if turn > 0 {
+        turn
+    } else {
+        j_i64(state.get("chara_info").and_then(|c| c.get("turn")))
+    };
+    if eff_turn <= 0 {
+        return advice;
+    }
+    let Some(&pid) = cfg.parent_config.race_schedule.get(&eff_turn.to_string()) else {
+        return advice;
+    };
+    if pid <= 0 {
+        return advice;
+    }
+    // Respect `is_enable == 0` if `home_info.command_info_array` explicitly disables Race (401).
+    if let Some(race_row) = find_command_row(state, 401) {
+        if let Some(en) = race_row.get("is_enable").and_then(|v| v.as_i64()) {
+            if en == 0 {
+                return advice;
+            }
+        }
+    }
+    let info = catalog().races.get(&pid).cloned().unwrap_or(catalog::RaceInfo {
+        program_id: pid,
+        name: format!("Race #{pid}"),
+        grade: String::new(),
+        track: String::new(),
+        distance: 0,
+        ground: String::new(),
+    });
+    let mut meta_bits = Vec::new();
+    if !info.grade.is_empty() { meta_bits.push(info.grade.clone()); }
+    if !info.track.is_empty() { meta_bits.push(info.track.clone()); }
+    if info.distance > 0 { meta_bits.push(format!("{}m", info.distance)); }
+    if !info.ground.is_empty() { meta_bits.push(info.ground.clone()); }
+    let meta_str = meta_bits.join(" · ");
+    let subline = if meta_str.is_empty() {
+        "Forced schedule (Scoremaxxer)".into()
+    } else {
+        format!("{meta_str}  |  Forced schedule (Scoremaxxer)")
+    };
+    AdviceSnap {
+        category: "race".into(),
+        headline: format!("ENTER RACE: {} [SCHED]", info.name),
+        subline,
+        action: AdviceAction::Race {
+            phase: "entry".into(),
+            program_id: pid,
+            race_name: info.name,
+            running_style: 0,
+            mandatory: false,
+            clock_limit: if cfg.burn_clocks { 1 } else { 18 },
+        },
+        ..Default::default()
+    }
+}
+
 // ── Human-Readable Decision Formatter ────────────────────────────────────────
 
-fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
+pub(crate) fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
     for k in ["home_info", "live_data_set", "venus_data_set"] {
         if let Some(arr) = state.get(k).and_then(|b| b.get("command_info_array")).and_then(|a| a.as_array()) {
             for row in arr {
@@ -2078,7 +2309,7 @@ fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
     None
 }
 
-fn summarize_training_row(row: Option<&J>) -> String {
+pub(crate) fn summarize_training_row(row: Option<&J>) -> String {
     let Some(row) = row else { return String::new() };
     let mut parts = Vec::new();
     let mut sp = 0i64;
@@ -2188,7 +2419,7 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
     let info = if pid > 0 {
         catalog().race_info(pid)
     } else {
-        crate::catalog::RaceInfo {
+        catalog::RaceInfo {
             program_id: 0,
             name: "Scheduled Race".into(),
             grade: String::new(),
@@ -2603,7 +2834,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
     if op == "venus_race_macro" {
         let phase = params.get("phase").and_then(|v| v.as_str()).unwrap_or("entry");
         let style_id = j_i64(params.get("running_style"));
-        let clock_note = if burn_clocks { " · Use Clock if not 1st" } else { "" };
+        let clock_note = " · Clock if not 1st";
         let (headline, subline) = match phase {
             "entry" => (
                 "ENTER GRAND MASTERS RACE".into(),
@@ -2720,5 +2951,59 @@ mod tests {
         assert!(cat.skill_name(200012).contains("Right-Handed"));
         let ev = cat.lookup_event_for_story(809001004, &[30021]).expect("override");
         assert!(ev.choices[0].summary.contains("WIT +5"));
+    }
+
+    #[test]
+    fn scoremaxxer_schedule_override_forces_scheduled_race_safely() {
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "scoremaxxer".into();
+        cfg.force_schedule_in_scoremaxxer = true;
+        cfg.parent_config.race_schedule.insert("46".into(), 78); // Mile Championship
+
+        let state = json!({"chara_info": {"turn": 46}});
+        let train = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let overridden = apply_scoremaxxer_schedule_override(train.clone(), &state, 46, &cfg);
+        assert!(overridden.headline.contains("[SCHED]"));
+        assert!(matches!(
+            overridden.action,
+            AdviceAction::Race {
+                program_id: 78,
+                mandatory: false,
+                ..
+            }
+        ));
+
+        // Never overrides Goddess Wisdom (let Wisdom fire first on the same turn!)
+        let wisdom = AdviceSnap {
+            category: "wisdom".into(),
+            headline: "ACTIVATE GODDESS WISDOM".into(),
+            action: AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let keep_w = apply_scoremaxxer_schedule_override(wisdom, &state, 46, &cfg);
+        assert_eq!(keep_w.action, AdviceAction::Wisdom);
+
+        // Does not override on unscheduled turns (e.g. Senior Summer T61)
+        let keep_t61 = apply_scoremaxxer_schedule_override(
+            train.clone(),
+            &json!({"chara_info": {"turn": 61}}),
+            61,
+            &cfg,
+        );
+        assert!(matches!(keep_t61.action, AdviceAction::Training { .. }));
+
+        // Does not override when toggle is OFF
+        cfg.force_schedule_in_scoremaxxer = false;
+        let keep_off = apply_scoremaxxer_schedule_override(train, &state, 46, &cfg);
+        assert!(matches!(keep_off.action, AdviceAction::Training { .. }));
     }
 }

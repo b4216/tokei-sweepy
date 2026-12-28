@@ -8,6 +8,7 @@ mod autoplay;
 mod catalog;
 mod client;
 mod engine;
+mod gemini;
 mod host;
 mod hud;
 mod il2cpp;
@@ -33,6 +34,12 @@ auto_ask=true
 mode=scoremaxxer
 advise_skills=false
 burn_clocks=false
+force_race_schedule=false
+coach_enabled=false
+coach_backend=gemini
+coach_api_key=
+coach_blueprint=cm24_long_s
+coach_goal_prompt=
 autoplay_dry_run=false
 autoplay_delay_ms=650
 api_url=https://mayano.top/sweepy
@@ -182,6 +189,26 @@ fn apply_cfg_from_disk(path: &Path) {
     let burn_clocks = kv_get(&kv, "burn_clocks")
         .map(|v| parse_bool(v, prev.burn_clocks))
         .unwrap_or(prev.burn_clocks);
+    let force_schedule_in_scoremaxxer = kv_get(&kv, "force_race_schedule")
+        .map(|v| parse_bool(v, prev.force_schedule_in_scoremaxxer))
+        .unwrap_or(prev.force_schedule_in_scoremaxxer);
+    let coach_enabled = kv_get(&kv, "coach_enabled")
+        .map(|v| parse_bool(v, prev.strategy_coach.enabled))
+        .unwrap_or(prev.strategy_coach.enabled);
+    let coach_backend = kv_get(&kv, "coach_backend")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| matches!(v.as_str(), "gemini" | "agy" | "rules"))
+        .unwrap_or_else(|| prev.strategy_coach.backend.clone());
+    let coach_api_key = kv_get(&kv, "coach_api_key")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| prev.strategy_coach.api_key.clone());
+    let coach_blueprint = kv_get(&kv, "coach_blueprint")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| prev.strategy_coach.blueprint.preset_slug.clone());
+    let coach_goal_prompt = kv_get(&kv, "coach_goal_prompt")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
     let autoplay_dry_run = kv_get(&kv, "autoplay_dry_run")
         .map(|v| parse_bool(v, prev.autoplay_dry_run))
         .unwrap_or(prev.autoplay_dry_run);
@@ -216,6 +243,17 @@ fn apply_cfg_from_disk(path: &Path) {
             c.auto_ask = auto_ask;
             c.advise_skills = advise_skills;
             c.burn_clocks = burn_clocks;
+            c.force_schedule_in_scoremaxxer = force_schedule_in_scoremaxxer;
+            c.strategy_coach.enabled = coach_enabled;
+            c.strategy_coach.backend = coach_backend;
+            c.strategy_coach.api_key = coach_api_key;
+            if !coach_goal_prompt.is_empty() {
+                if coach_goal_prompt != c.strategy_coach.blueprint.goal_prompt {
+                    gemini::apply_goal_prompt(&mut c.strategy_coach.blueprint, &coach_goal_prompt);
+                }
+            } else if coach_blueprint != c.strategy_coach.blueprint.preset_slug {
+                c.strategy_coach.blueprint = gemini::blueprint_preset(&coach_blueprint);
+            }
             c.autoplay_dry_run = autoplay_dry_run;
             c.autoplay_delay_ms = autoplay_delay_ms;
             c.mode = mode;

@@ -266,6 +266,7 @@ mod tests {
                 live_perf: [0; 5],
                 live_mastered: 0,
                 running_style: 0,
+                pace_checkpoint: None,
             },
             event_view: if with_event {
                 Some(EventViewSnap {

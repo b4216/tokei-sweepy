@@ -38,9 +38,12 @@ static LAST_ACTION_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 static RACE_SKIP_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DIALOG_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WISDOM_FLASH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WISDOM_ABSORB_MS: AtomicU64 = AtomicU64::new(0);
 
 const SETTLE_MS: u64 = 250;
-const DIALOG_CLOSE_SETTLE_MS: u64 = 750;
+const DIALOG_CLOSE_SETTLE_MS: u64 = 850;
+const WISDOM_ABSORB_COOLDOWN_MS: u64 = 4_500;
 const LEARN_AFTER_MS: u64 = 5_000;
 const STUCK_PAUSE_MS: u64 = 16_000;
 const BTN_FRESH_MS: u64 = 600;
@@ -72,6 +75,9 @@ struct DriverState {
     selected_race_gen: u64,
     style_changed_gen: u64,
     steps_on_state_gen: u32,
+    /// True while driving a Grand Masters scenario race (Growth Race / WBC / SWBC / GM Final)
+    /// so the Result-screen safety net always hands over to the player if we don't finish 1st.
+    in_venus_race: bool,
     /// Cached Transform paths for every `ButtonCommon` seen recently (keyed by pointer).
     path_cache: HashMap<usize, (String, String)>,
     /// Live play-pane buttons seen in the last `BTN_FRESH_MS` (excludes Steam's RightUIRoot!).
@@ -86,7 +92,7 @@ fn driver() -> &'static Mutex<DriverState> {
 }
 
 fn alog(msg: &str) {
-    crate::log(&format!("[auto] {msg}"));
+    crate::log(&format!("[sweepy-auto] {msg}"));
 }
 
 fn set_status(s: impl Into<String>) {
@@ -161,6 +167,16 @@ pub fn notify_advice(advice: AdviceSnap, turn: i64, scenario_id: i64, running_st
     let now = now_ms();
     LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
     if let Ok(mut g) = driver().lock() {
+        match &advice.action {
+            AdviceAction::VenusRace { .. } => g.in_venus_race = true,
+            AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+            | AdviceAction::Wisdom
+            | AdviceAction::Race { .. } => g.in_venus_race = false,
+            _ => {}
+        }
         g.pending = Some(PendingAdvice {
             gen,
             state_gen_at_receipt: sg,
@@ -354,12 +370,12 @@ pub fn pump() {
         return;
     }
 
-    let (pending, live_btns) = match driver().lock() {
+    let (pending, live_btns, in_venus_race) = match driver().lock() {
         Ok(mut g) => {
             g.live_buttons
                 .retain(|_, b| now.saturating_sub(b.last_ms) <= BTN_FRESH_MS);
             let btns: Vec<LiveBtn> = g.live_buttons.values().cloned().collect();
-            (g.pending.clone(), btns)
+            (g.pending.clone(), btns, g.in_venus_race)
         }
         Err(_) => return,
     };
@@ -381,8 +397,22 @@ pub fn pump() {
     // 2) Stuck watchdog — pause cleanly and leave `[stuck-probe]` button paths in the log
     let idle_ms = now.saturating_sub(LAST_PROGRESS_MS.load(Ordering::Relaxed));
     if idle_ms >= STUCK_PAUSE_MS {
+        let diag = unsafe {
+            let show_dlg = bridge::is_show_dialog();
+            let vflash = bridge::has_venus_flash_playing();
+            let ff = bridge::forefront_dialog_transform()
+                .map(|tf| bridge::object_path(tf))
+                .unwrap_or_default();
+            let train_en = bridge::first_of_class("Gallop.SingleModeMainViewTrainingFooter")
+                .and_then(|f| {
+                    let fk = il2cpp::object_class(f as il2cpp::Object);
+                    il2cpp::field_offset(fk, "_onClickEnable")
+                        .map(|o| *((f as usize + o) as *const u8) != 0)
+                });
+            format!("is_show_dialog={show_dlg} vflash={vflash} forefront='{ff}' train_onClickEnable={train_en:?}")
+        };
         alog(&format!(
-            "Stuck for {idle_ms}ms on '{}' — pausing cleanly ({} live play-pane buttons; see [stuck-probe] above)",
+            "Stuck for {idle_ms}ms on '{}' — pausing cleanly ({} live play-pane buttons; {diag})",
             pend.advice.headline,
             live_btns.len()
         ));
@@ -391,7 +421,7 @@ pub fn pump() {
     }
 
     // 3) Live danger screen checks (error dialogs, alarm clock/continue, skill learning, retire)
-    if let Some(danger) = check_danger_screens(&live_btns) {
+    if let Some(danger) = check_danger_screens(&live_btns, &pend, in_venus_race) {
         set_enabled(false, &danger);
         return;
     }
@@ -409,8 +439,60 @@ pub fn pump() {
     }
 }
 
-fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
+/// Pure decision helper for the Race Result screen's `ContinueButton` (Alarm Clock / Try Again).
+/// Returns a pause reason whenever autoplay must hand over to the player instead of clicking Next.
+pub(crate) fn race_continue_pause_reason(
+    has_continue_btn: bool,
+    has_next_btn: bool,
+    place: i32,
+    continues_available: i32,
+    action: &AdviceAction,
+    in_venus_race: bool,
+) -> Option<String> {
+    if !has_continue_btn || continues_available == 0 {
+        return None;
+    }
+    // If we won 1st place, `ContinueButton` is just a special result-advance button (never retry).
+    if place == 1 {
+        return None;
+    }
+    let is_gm_race = in_venus_race || matches!(action, AdviceAction::VenusRace { .. });
+    if is_gm_race && place != 1 {
+        let p_txt = if place > 1 { format!("P{place}") } else { "non-1st".into() };
+        return Some(format!(
+            "GM Race {p_txt} — Alarm Clock available (click Try Again / Next manually, F8 to resume)"
+        ));
+    }
+    let failed_goal = match action {
+        AdviceAction::RacePrediction {
+            clock_limit,
+            alarm_clock,
+            ..
+        } => *alarm_clock || (place > 1 && *clock_limit > 0 && place > *clock_limit),
+        AdviceAction::Race {
+            mandatory: true,
+            clock_limit,
+            ..
+        } => place > 1 && *clock_limit > 0 && (place as i64) > *clock_limit,
+        _ => false,
+    };
+    if failed_goal || !has_next_btn {
+        let p_txt = if place > 1 { format!("P{place}") } else { "loss".into() };
+        return Some(format!(
+            "Race {p_txt} — Alarm Clock / Continue available (decide manually, F8 to resume)"
+        ));
+    }
+    None
+}
+
+fn check_danger_screens(
+    live_btns: &[LiveBtn],
+    pend: &PendingAdvice,
+    in_venus_race: bool,
+) -> Option<String> {
     // 1) Check live play-pane button paths for critical modals/screens
+    let mut has_continue_btn = false;
+    let mut has_next_btn = false;
     for b in live_btns {
         let pl = b.path.to_ascii_lowercase();
         if pl.contains("routecontinue")
@@ -418,6 +500,12 @@ fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
             || pl.contains("scenariofree_racecontinue")
         {
             return Some("Alarm Clock / Continue dialog — decide manually".into());
+        }
+        if b.name == "ContinueButton" {
+            has_continue_btn = true;
+        }
+        if b.name == "NextButton" || b.name == "SingleModeNextButton" {
+            has_next_btn = true;
         }
         if pl.contains("singlemodeskilllearningview") || pl.contains("skilllearningview") {
             return Some("Skill Learning screen open".into());
@@ -427,6 +515,20 @@ fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
         }
         if pl.contains("dialogerror") || pl.contains("errordialog") {
             return Some("Game error dialog open".into());
+        }
+    }
+    // 1b) Result-screen Alarm Clock ("Try Again" = `ContinueButton`) hand-off for GM races & failed goals
+    if has_continue_btn {
+        let (place, continues) = (0, -1);
+        if let Some(reason) = race_continue_pause_reason(
+            has_continue_btn,
+            has_next_btn,
+            place,
+            continues,
+            &pend.advice.action,
+            in_venus_race,
+        ) {
+            return Some(reason);
         }
     }
     // 2) Also check DialogManager.get_IsShowErrorDialog() & Continue MonoBehaviours
@@ -442,7 +544,7 @@ fn click_button_or_dry(btn: *mut c_void, label: &str) -> bool {
         set_status(format!("[DRY] {label}"));
         return true;
     }
-    let ok = crate::host::ui_click(btn);
+    let ok = unsafe { crate::host::ui_click(btn) };
     if ok {
         alog(&format!("clicked {label}"));
     }
@@ -652,22 +754,37 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
     }
 
     // 0b) Handle Grand Masters Goddess Wisdom popups/dialogs first — STRICTLY scoped to each
-    //     dialog's OWN enclosing `DialogCommon(Clone)` so a stacked confirmation dialog NEVER
-    //     clicks the buried Insight Tree's ButtonRight, and a closing/pooled Wisdom dialog NEVER
-    //     clicks Cancel (ButtonLeft) on an unrelated dialog (like Race Entry Confirm!).
+    //     dialog's OWN enclosing `DialogCommon(Clone)` AND gated on `DialogManager.GetForeFrontDialog()`
+    //     so we NEVER click a dialog while another dialog is still closing/pushing on top of it.
     //     CRITICAL:
-    //       1) While the Goddess Wisdom activation Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
-    //          is playing, WAIT (`return false`) — closing `SpiritTree` or clicking Home mid-Flash
-    //          leaves `DialogManager`'s camera blur & input-lock permanently stuck ON!
-    //       2) If any Goddess dialog is active in the play pane, ALWAYS wait (`return false`)
-    //          if its button is transiently locked/stale rather than falling through to Home!
-    if bridge::has_venus_flash_playing() {
-        LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
+    //       1) Right after clicking `Confirm Absorb Wisdom [ButtonRight]`, Grand Masters plays a
+    //          ~3s absorption cutscene inside `DialogSingleModeScenarioVenusSpiritTree` (protected
+    //          from human clicks by `SteamInputBlock`, while `ButtonLeft.IsLock()` stays `false`!).
+    //          Clicking `Close Insight Tree [ButtonLeft]` prematurely mid-cutscene destroys the
+    //          dialog before the coroutine finishes, permanently leaking `DialogManager`'s camera
+    //          blur & locking `ButtonCommon.IsLock() == true`! Wait a full `WISDOM_ABSORB_COOLDOWN_MS`
+    //          (4.5s) after `Confirm Absorb Wisdom` so the cutscene completes and closes naturally.
+    //       2) While the Goddess Wisdom Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
+    //          is playing, WAIT (`return false`) + record `LAST_WISDOM_FLASH_MS`.
+    //       3) For `DialogSingleModeScenarioVenusSpiritAcquired` ("Wisdom Acquired!"), ALWAYS dismiss
+    //          it via `ButtonLeft` ("Close") first — NEVER chain-open `SpiritTree` via `ButtonRight`.
+    let now = now_ms();
+    let last_absorb = LAST_WISDOM_ABSORB_MS.load(Ordering::Relaxed);
+    if last_absorb > 0 && now < last_absorb.saturating_add(WISDOM_ABSORB_COOLDOWN_MS) {
+        LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+        LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+        set_status("Waiting for Goddess Wisdom animation...");
         return false;
     }
-    for (cls, r_lbl, l_lbl, r_st, l_st) in [
+    if bridge::has_venus_flash_playing() {
+        LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+        LAST_WISDOM_FLASH_MS.store(now, Ordering::Relaxed);
+        return false;
+    }
+    for (cls, want_right, r_lbl, l_lbl, r_st, l_st) in [
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritActivateConfirm",
+            want_wisdom,
             "Confirm Absorb Wisdom",
             "Close Wisdom Confirm",
             "Absorbing Goddess Wisdom (confirm)",
@@ -675,6 +792,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritTree",
+            want_wisdom,
             "Insight Tree Absorb",
             "Close Insight Tree",
             "Clicking Insight Tree Absorb",
@@ -682,6 +800,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritAcquired",
+            false, // ALWAYS close first; step_wisdom opens Insight Tree cleanly from Home!
             "Wisdom Acquired Confirm",
             "Dismiss Wisdom Acquired",
             "Opening Insight Tree from popup",
@@ -689,14 +808,25 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
     ] {
         if has_active_play_dialog_class(cls) {
-            LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
-            let side = if want_wisdom { DialogSide::Right } else { DialogSide::Left };
-            let lbl = if want_wisdom { r_lbl } else { l_lbl };
+            LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+            // After Wisdom absorption Flash ends, wait briefly before closing Insight Tree
+            // so its post-activation UI refresh & blur state settle cleanly.
+            if !want_right && cls.ends_with("VenusSpiritTree") {
+                let last_flash = LAST_WISDOM_FLASH_MS.load(Ordering::Relaxed);
+                if last_flash > 0 && now < last_flash.saturating_add(1200) {
+                    return false;
+                }
+            }
+            let side = if want_right { DialogSide::Right } else { DialogSide::Left };
+            let lbl = if want_right { r_lbl } else { l_lbl };
             if click_dialog_btn_for_class(cls, btns, side, lbl) {
-                set_status(if want_wisdom { r_st } else { l_st });
+                if want_right && cls.ends_with("VenusSpiritActivateConfirm") {
+                    LAST_WISDOM_ABSORB_MS.store(now_ms(), Ordering::Relaxed);
+                }
+                set_status(if want_right { r_st } else { l_st });
                 return true;
             }
-            // Dialog is still animating/opening/closing — wait instead of clicking behind it!
+            // Dialog is still animating/opening/closing or not forefront yet — wait!
             return false;
         }
     }
@@ -1036,18 +1166,38 @@ unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[Liv
                     })
                     .map(|(p, _, _)| *p)
             } else {
-                // Non-GM Pal card (prefer unlocked group/pal card, never solo or completed)
-                annotated
-                    .iter()
-                    .find(|(_, grp, txt)| {
-                        (*grp
-                            || txt.contains("progenitor")
-                            || txt.contains("guide")
-                            || txt.contains("group event")
-                            || txt.contains("support"))
-                            && !txt.contains("event complete")
-                            && !txt.contains("complete all events")
-                            && !txt.contains("trainee")
+                // `select_id == 0` (e.g. Strategy Coach override to PAL / GROUP OUTING):
+                // Check Modal 2 rows FIRST so we NEVER click Modal 1's "group event" card behind Modal 2!
+                //   Tier 1 (Modal 2): incomplete individual Goddess (Darley -> Byerley -> Godolphin)
+                //   Tier 2 (Modal 2): unlocked `*grp` Progenitors & Guides finale row
+                //   Tier 3 (Modal 1): "group event" / Pal card row to open Modal 2
+                let pick_goddess = |name: &str| {
+                    annotated
+                        .iter()
+                        .find(|(_, _, txt)| txt.contains(name) && !txt.contains("event complete"))
+                };
+                pick_goddess("darley")
+                    .or_else(|| pick_goddess("byerley"))
+                    .or_else(|| pick_goddess("godolphin"))
+                    .or_else(|| {
+                        annotated.iter().find(|(_, grp, txt)| {
+                            *grp
+                                && !txt.contains("event complete")
+                                && !txt.contains("complete all events")
+                                && !txt.contains("group event")
+                                && !txt.contains("trainee")
+                        })
+                    })
+                    .or_else(|| {
+                        annotated.iter().find(|(_, _, txt)| {
+                            (txt.contains("group event")
+                                || txt.contains("progenitor")
+                                || txt.contains("guide")
+                                || txt.contains("support"))
+                                && !txt.contains("event complete")
+                                && !txt.contains("complete all events")
+                                && !txt.contains("trainee")
+                        })
                     })
                     .or_else(|| annotated.first())
                     .map(|(p, _, _)| *p)
@@ -1928,10 +2078,18 @@ unsafe fn click_dialog_btn_for_class(
     if all_footer.is_empty() {
         return false;
     }
+    let forefront_tf = bridge::forefront_dialog_transform();
     for comp in comps {
         let Some(dlg_root) = bridge::dialog_common_root(comp) else {
             continue;
         };
+        // If DialogManager reports a forefront dialog, ONLY click if THIS dialog IS the forefront
+        // (never click a dialog that is behind another dialog or still mid-push/mid-close!).
+        if let Some(ff_tf) = forefront_tf {
+            if dlg_root != ff_tf {
+                continue;
+            }
+        }
         let root_path = bridge::object_path(dlg_root);
         if root_path.is_empty() || is_right_sidebar_path(&root_path) {
             continue;
@@ -2128,6 +2286,24 @@ mod bridge {
     pub unsafe fn has_venus_flash_playing() -> bool {
         first_of_class("Gallop.PartsSingleModeScenarioVenusSpiritTreeFlashPlayer").is_some()
             || first_of_class("Gallop.PartsSingleModeScenarioVenusGetSpiritFlashPlayer").is_some()
+    }
+
+    /// Transform of `Gallop.DialogManager.GetForeFrontDialog()` (the topmost active `DialogCommon`),
+    /// if any play-pane dialog is currently forefront.
+    pub unsafe fn forefront_dialog_transform() -> Option<*mut c_void> {
+        let k_dm = il2cpp::class("Gallop.DialogManager");
+        if k_dm.is_null() {
+            return None;
+        }
+        let m = il2cpp::method(k_dm, "GetForeFrontDialog", 0);
+        if m.is_null() {
+            return None;
+        }
+        let (ret, exc) = il2cpp::runtime_invoke_exc(m, std::ptr::null_mut(), &mut []);
+        if !exc.is_null() || !plausible(ret as *mut c_void) {
+            return None;
+        }
+        component_transform(ret as *mut c_void)
     }
 
     pub unsafe fn check_danger_screens() -> Option<String> {
@@ -2428,6 +2604,41 @@ mod tests {
 
         let finish = format_decision(&json!({"op": "terminal_finish", "params": {}}), &state, false);
         assert!(manual_pause_reason(&finish.action).is_some());
+    }
+
+    #[test]
+    fn race_continue_handover_catches_gm_losses_and_failed_goals() {
+        let gm_action = AdviceAction::VenusRace {
+            phase: "start".into(),
+            running_style: 3,
+        };
+        // Grand Masters Growth/WBC/SWBC/Final P2 with retries left -> MUST pause & hand over!
+        assert!(race_continue_pause_reason(true, true, 2, 3, &gm_action, true).is_some());
+        // Even if AdviceAction already switched to RaceEnd/RacePrediction, `in_venus_race` still catches P2!
+        assert!(race_continue_pause_reason(
+            true,
+            true,
+            2,
+            3,
+            &AdviceAction::RaceEnd { result_rank: 2 },
+            true
+        )
+        .is_some());
+        // Won 1st place -> never pause
+        assert!(race_continue_pause_reason(true, true, 1, 3, &gm_action, true).is_none());
+        // Retries exhausted (`continues == 0`) -> don't pause (avoids Carat purchase prompt)
+        assert!(race_continue_pause_reason(true, true, 2, 0, &gm_action, true).is_none());
+        // Normal career goal (Top 3): P2 passes goal -> don't pause; P4 fails goal -> MUST pause!
+        let top3_goal = AdviceAction::Race {
+            phase: "start".into(),
+            program_id: 1001,
+            race_name: "Arima Kinen".into(),
+            running_style: 3,
+            mandatory: true,
+            clock_limit: 3,
+        };
+        assert!(race_continue_pause_reason(true, true, 2, 3, &top3_goal, false).is_none());
+        assert!(race_continue_pause_reason(true, true, 4, 3, &top3_goal, false).is_some());
     }
 
     #[test]
