@@ -1,4 +1,12 @@
-# tokei-sweepy
+# tokei-sweepy (Deprecated & Archived)
+
+> **Deprecated — Sweepy is now built into [Tokei](https://github.com/b4216/Tokei) (`v1.2.3+`).**
+> This standalone plugin repository is archived and no longer maintained.
+> If you are upgrading to **Tokei v1.2.3+**, **delete `trackside_plugins\sweepy.dll` and `trackside_plugins\sweepy.menu.cfg`** so the old plugin does not conflict with the built-in advisor.
+>
+> Credits: **[SweepTosher/umamusume-sweepy](https://github.com/SweepTosher/umamusume-sweepy)**
+
+---
 
 Standalone **Sweepy Brain** career advisor plugin for [Tokei](https://github.com/b4216/Tokei) (Umamusume Pretty Derby, Global), built on **Tokei Plugin API v1**.
 
